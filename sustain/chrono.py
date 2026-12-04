@@ -54,8 +54,9 @@ Re-training policies (when)
 
 Every policy is charged the same way. At each test window t the current model(s) score the
 window first (that is what is reported), then the policy decides whether to re-train on the
-flows of windows (last_retrain, t]; labels for those flows are assumed available at that point,
-the same assumption the rolling protocol of E14 makes.
+flows of the windows not yet used for training; by default their labels are assumed available at
+that point, the same assumption the rolling protocol of E14 makes. The revision experiments relax
+this with `label_delay` and `label_mode` (see replay()).
 
 What is measured directly (per re-training event)
     cpu_s            process CPU time of the training computation, single-threaded
@@ -258,7 +259,8 @@ class Learner:
 def replay(data: dict, protocol: str, policy: str, w_init: int = 16, seed: int = 42,
            rounds: int = 5, local_epochs: int = 2, delta: float = 0.05, f1_floor: float = 0.5,
            drift_z: float = 3.0, history_cap: int | None = None, verbose: bool = False,
-           standardise_inplace: bool = False) -> dict:
+           standardise_inplace: bool = False, label_delay: int = 0, label_mode: str = "full",
+           label_frac: float = 1.0, record_detail: bool = False) -> dict:
     """Replay the stream with one protocol under one re-training policy.
 
     policy: one of POLICIES
@@ -266,7 +268,29 @@ def replay(data: dict, protocol: str, policy: str, w_init: int = 16, seed: int =
     standardise_inplace: overwrite data["X"] with its standardised values instead of allocating a
         second copy (the parallel runner loads a fresh cache per replay, so it passes True; a
         caller that reuses `data` for several replays must leave it False)
+
+    Label availability (revision experiments; the defaults reproduce the immediate, complete labels
+    of the original study exactly):
+    label_delay: labels of window w become available only after window w + label_delay has been
+        scored. A re-training decided after window t uses the flows of windows
+        (last labelled window used, t - label_delay]; if that range is empty the decision is
+        recorded but no re-training happens. Only the training set is delayed: the `oracle`
+        and `ddm` policies still read the labels of window t for their decision, so they are
+        not meaningful with label_delay > 0 (the revision runs them only with the defaults).
+    label_mode: "full"   every flow of those windows is labelled correctly;
+                "random" only a seeded random fraction `label_frac` of the flows is labelled,
+                         the rest is not used for training;
+                "alert"  benign-by-default: flows the deployed detector flagged are labelled
+                         correctly (an analyst confirms or rejects each alert), every unflagged
+                         flow is labelled benign, so missed attacks enter training as benign.
+        The initial training on the first w_init windows is always fully labelled.
+    record_detail: also record per-family support and recall per window and per-district
+        confusion counts over the test stream (needs data["ytype"]).
     """
+    if label_mode not in ("full", "random", "alert"):
+        raise ValueError(label_mode)
+    if label_delay < 0:
+        raise ValueError(label_delay)
     X, y, win, dist = data["X"], data["y"], data["win"], data["district"]
     k, n_win, d = data["meta"]["k"], data["meta"]["n_windows"], X.shape[1]
 
@@ -280,8 +304,16 @@ def replay(data: dict, protocol: str, policy: str, w_init: int = 16, seed: int =
         blk = X[a0:a0 + 200000]
         Xs[a0:a0 + 200000] = (blk - mu) / sd
 
-    def by_district(mask):
-        return ([Xs[mask & (dist == i)] for i in range(k)], [y[mask & (dist == i)] for i in range(k)])
+    def by_district(mask, yy=None):
+        yy = y if yy is None else yy
+        return ([Xs[mask & (dist == i)] for i in range(k)], [yy[mask & (dist == i)] for i in range(k)])
+
+    # global per-row prediction of the deployed model at scoring time (-1 = not scored); used by the
+    # benign-by-default label mode and by the per-district / per-family accounting
+    P = np.full(len(y), -1, dtype=np.int8)
+    labelled = None
+    if label_mode == "random":
+        labelled = np.random.default_rng(seed + 7919).random(len(y)) < label_frac
 
     learner_protocol = protocol
     if protocol == "tree_cap":
@@ -291,6 +323,7 @@ def replay(data: dict, protocol: str, policy: str, w_init: int = 16, seed: int =
     Xd, yd = by_district(init)
     rec = L.train(Xd, yd, first=True); rec.update(window=w_init - 1, kind="initial"); events.append(rec)
     last_retrain = w_init - 1
+    labelled_upto = w_init - 1          # last window whose flows have been used for training
     prev_alert = None
     # drift reference: per-window feature means during initial training, and their spread
     init_means = np.stack([Xs[win == t].mean(axis=0) for t in range(w_init)])
@@ -313,12 +346,18 @@ def replay(data: dict, protocol: str, policy: str, w_init: int = 16, seed: int =
         Xd, yd = by_district(m)
         with _Cpu() as c:
             preds = L.predict(Xd)
+        for i in range(k):
+            P[m & (dist == i)] = preds[i]
         pooled = _score(np.concatenate(yd), np.concatenate(preds))
         pooled.update(window=t, day=str(data["day"][m][0]), infer_cpu_s=c.cpu,
                       windows_since_retrain=t - last_retrain)
         for i in range(k):
             if len(yd[i]):
                 s = _score(yd[i], preds[i]); pooled[f"f1_d{i}"] = s["f1"]; pooled[f"recall_d{i}"] = s["recall"]
+        if record_detail:
+            yt, pw = data["ytype"][m], P[m]
+            pooled["fam"] = {str(f): [int((yt == f).sum()), int(((yt == f) & (pw == 1)).sum())]
+                             for f in np.unique(yt) if str(f) != "benign"}
         per_window.append(pooled)
 
         # ---- policy decision, using only what is observable after scoring window t --------- #
@@ -350,12 +389,21 @@ def replay(data: dict, protocol: str, policy: str, w_init: int = 16, seed: int =
                 retrain = detector.update_batch(err)
             pooled["trigger_cpu_s"] = c.cpu
         pooled.setdefault("trigger_cpu_s", 0.0)
+        if retrain:
+            hi = t - label_delay                                  # newest window whose labels exist
+            mm = (win > labelled_upto) & (win <= hi)
+            if label_mode == "random":
+                mm = mm & labelled
+            if hi <= labelled_upto or not mm.any():
+                retrain = False
+                pooled["retrain_no_labels"] = True                # decided, but nothing labelled to learn from
         pooled["retrained_after"] = bool(retrain)
         if retrain:
-            mm = (win > last_retrain) & (win <= t)
-            Xn, yn = by_district(mm)
-            rec = L.train(Xn, yn, first=False); rec.update(window=t, kind="retrain"); events.append(rec)
+            yy = np.where(P == 1, y, 0).astype(y.dtype) if label_mode == "alert" else y
+            Xn, yn = by_district(mm, yy)
+            rec = L.train(Xn, yn, first=False); rec.update(window=t, kind="retrain", labels_upto=int(hi)); events.append(rec)
             last_retrain = t
+            labelled_upto = hi
             if detector is not None:
                 detector.reset()
             if verbose:
@@ -384,5 +432,29 @@ def replay(data: dict, protocol: str, policy: str, w_init: int = 16, seed: int =
                    init_cpu_s=float(events[0]["cpu_s"]), init_gflop=float(events[0]["gflop"]),
                    infer_cpu_s=float(sum(r["infer_cpu_s"] for r in test)),
                    trigger_cpu_s=float(sum(r.get("trigger_cpu_s", 0.0) for r in test)),
-                   param_bytes=int(L.param_bytes))
+                   param_bytes=int(L.param_bytes),
+                   k=int(k), label_delay=int(label_delay), label_mode=label_mode, label_frac=float(label_frac),
+                   n_retrain_no_labels=int(sum(1 for r in test if r.get("retrain_no_labels"))))
+    if record_detail:
+        tm = win >= w_init
+        dist_cm = []
+        for i in range(k):
+            mi = tm & (dist == i)
+            yi, pi = y[mi], P[mi]
+            tpi, fpi = int(((yi == 1) & (pi == 1)).sum()), int(((yi == 0) & (pi == 1)).sum())
+            fni, tni = int(((yi == 1) & (pi == 0)).sum()), int(((yi == 0) & (pi == 0)).sum())
+            dist_cm.append(dict(tp=tpi, fp=fpi, fn=fni, tn=tni,
+                                f1=float(2 * tpi / max(2 * tpi + fpi + fni, 1)), fpr=float(fpi / max(fpi + tni, 1))))
+        summary["district"] = dist_cm
+        summary["worst_district_f1"] = float(min((c["f1"] for c in dist_cm if c["tp"] + c["fn"] > 0), default=float("nan")))
+        yt, pt = data["ytype"][tm], P[tm]
+        fam = {}
+        for f in np.unique(yt):
+            if str(f) == "benign":
+                continue
+            sel = yt == f
+            fam[str(f)] = dict(n=int(sel.sum()), tp=int((pt[sel] == 1).sum()), recall=float((pt[sel] == 1).mean()))
+        summary["family"] = fam
+        rec_f = [v["recall"] for v in fam.values()]
+        summary["macro_recall"] = float(np.mean(rec_f)) if rec_f else float("nan")
     return dict(summary=summary, per_window=per_window, events=events)
